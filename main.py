@@ -2,15 +2,30 @@ import os
 import re
 import configparser
 import argparse
+import sys
 from typing import List, Dict, Optional, Tuple
 from openai import OpenAI, APIError, RateLimitError, APIConnectionError
 import time
 
+# 获取程序运行目录（兼容PyInstaller打包）
+def get_app_dir() -> str:
+    """获取应用程序所在目录"""
+    if getattr(sys, 'frozen', False):
+        # PyInstaller打包后的exe目录
+        return os.path.dirname(os.path.abspath(sys.executable))
+    else:
+        # 开发模式下的脚本目录
+        return os.path.dirname(os.path.abspath(__file__))
+
 class ChatSummaryProcessor:
     """聊天记录总结处理器"""
     
-    def __init__(self, config_path: str = 'config.ini'):
+    def __init__(self, config_path: str = None):
         """初始化处理器，加载配置"""
+        # 默认配置文件路径（相对于程序目录）
+        if config_path is None:
+            app_dir = get_app_dir()
+            config_path = os.path.join(app_dir, 'config.ini')
         self.config = self._load_config(config_path)
         self.client = self._init_client()
         self._init_parameters()
@@ -138,7 +153,7 @@ class ChatSummaryProcessor:
                 f.write('\n')  # 文件末尾换行
             
             splits.append(split_name)
-            print(f"      创建切割文件: {split_name} ({len(chunk_messages)}条消息)")
+            print(f"      创建切割文件: {os.path.basename(split_name)} ({len(chunk_messages)}条消息)")
         
         return splits
     
@@ -190,6 +205,11 @@ class ChatSummaryProcessor:
         """处理单个文件并返回汇总文件路径"""
         print(f"\n    --- 处理文件: {os.path.basename(file_path)} ---")
         
+        # 获取文件所在目录
+        file_dir = os.path.dirname(file_path)
+        if not file_dir:
+            file_dir = get_app_dir()
+        
         # 读取文件
         with open(file_path, 'r', encoding='utf-8') as f:
             content = f.read()
@@ -202,7 +222,7 @@ class ChatSummaryProcessor:
         print(f"    消息条数: {len(messages)}")
         print(f"    消息分块: {len(chunks)} 个")
         
-        # 生成汇总文件名
+        # 生成汇总文件名（确保输出到原始文件所在目录）
         base_name = os.path.splitext(file_path)[0]
         if '_part' in base_name:
             original_base = base_name.rsplit('_part', 1)[0]
@@ -256,6 +276,9 @@ class ChatSummaryProcessor:
     
     def process_file(self, file_path: str) -> List[str]:
         """处理单个txt文件，返回生成的汇总文件列表"""
+        # 获取文件的绝对路径
+        file_path = os.path.abspath(file_path)
+        
         print(f"\n=== 开始处理: {os.path.basename(file_path)} ===")
         
         # 读取文件内容
@@ -278,7 +301,7 @@ class ChatSummaryProcessor:
             num_splits, max_messages = self._calculate_splits_needed(message_count)
             print(f"  计划切割为 {num_splits} 份，每份约 {max_messages} 条消息")
             
-            # 执行切割
+            # 执行切割（临时文件放在原始文件所在目录）
             split_files = self._split_file(file_path, max_messages)
             
             # 处理切割文件
@@ -298,14 +321,25 @@ class ChatSummaryProcessor:
         print(f"=== {os.path.basename(file_path)} 处理完成 ===")
         return summary_files
     
-    def get_txt_files(self, directory: str = '.') -> List[str]:
-        """获取目录下所有txt文件（排除requirements.txt）"""
+    def get_txt_files(self, directory: str = None) -> List[str]:
+        """获取目录下所有txt文件（排除requirements.txt）
+        
+        Args:
+            directory: 搜索目录，默认为程序所在目录
+        
+        Returns:
+            txt文件路径列表（绝对路径）
+        """
+        if directory is None:
+            directory = get_app_dir()
+        
         txt_files = []
         for file in os.listdir(directory):
-            if file.endswith('.txt') and os.path.isfile(file):
+            file_path = os.path.join(directory, file)
+            if file.endswith('.txt') and os.path.isfile(file_path):
                 # 排除requirements.txt
                 if file.lower() != 'requirements.txt':
-                    txt_files.append(file)
+                    txt_files.append(file_path)
         return sorted(txt_files)
 
 def main():
@@ -315,63 +349,86 @@ def main():
     parser.add_argument('--all', action='store_true', help='处理所有txt文件')
     args = parser.parse_args()
     
-    # 初始化处理器
-    processor = ChatSummaryProcessor()
+    # 获取程序目录
+    app_dir = get_app_dir()
     
-    print("=== 聊天记录整理总结程序 ===")
-    print(f"配置参数:")
-    print(f"  - 模型: {processor.model}")
-    print(f"  - 最大上下文: {processor.max_tokens:,} tokens")
-    print(f"  - 单次处理消息数: {processor.chunk_size} 条")
-    print(f"  - 单次总结token: {processor.summary_size}")
-    print(f"  - 分块重叠比例: {processor.overlap_ratio * 100:.0f}%")
-    print()
-    
-    # 获取文件列表
-    txt_files = processor.get_txt_files()
-    
-    if not txt_files:
-        print("❌ 未找到任何聊天记录txt文件")
-        return
-    
-    # 确定要处理的文件
-    files_to_process = []
-    if args.file:
-        if args.file in txt_files:
-            files_to_process = [args.file]
-        else:
-            print(f"❌ 文件 {args.file} 不存在")
-            return
-    elif args.all:
-        files_to_process = txt_files
-    else:
-        # 交互式选择
-        print(f"找到 {len(txt_files)} 个聊天记录文件:")
-        for i, file in enumerate(txt_files, 1):
-            print(f"  {i}. {file}")
+    try:
+        # 初始化处理器
+        processor = ChatSummaryProcessor()
+        
+        print("=== 聊天记录整理总结程序 ===")
+        print(f"程序目录: {app_dir}")
+        print(f"配置参数:")
+        print(f"  - 模型: {processor.model}")
+        print(f"  - 最大上下文: {processor.max_tokens:,} tokens")
+        print(f"  - 单次处理消息数: {processor.chunk_size} 条")
+        print(f"  - 单次总结token: {processor.summary_size}")
+        print(f"  - 分块重叠比例: {processor.overlap_ratio * 100:.0f}%")
         print()
         
-        while True:
-            choice = input("请输入要处理的文件序号（多个用逗号分隔，或输入 'all' 处理全部）: ")
-            if choice.lower() == 'all':
-                files_to_process = txt_files
-                break
+        # 获取文件列表
+        txt_files = processor.get_txt_files(app_dir)
+        
+        if not txt_files:
+            print("❌ 未找到任何聊天记录txt文件")
+            return
+        
+        # 确定要处理的文件
+        files_to_process = []
+        if args.file:
+            # 支持相对路径和绝对路径
+            target_file = args.file
+            if not os.path.isabs(target_file):
+                target_file = os.path.join(app_dir, target_file)
             
-            try:
-                indices = [int(x.strip()) - 1 for x in choice.split(',')]
-                files_to_process = [txt_files[i] for i in indices if 0 <= i < len(txt_files)]
-                if files_to_process:
+            if target_file in txt_files:
+                files_to_process = [target_file]
+            else:
+                print(f"❌ 文件 {args.file} 不存在")
+                return
+        elif args.all:
+            files_to_process = txt_files
+        else:
+            # 交互式选择
+            print(f"找到 {len(txt_files)} 个聊天记录文件:")
+            for i, file in enumerate(txt_files, 1):
+                print(f"  {i}. {os.path.basename(file)}")
+            print()
+            
+            while True:
+                choice = input("请输入要处理的文件序号（多个用逗号分隔，或输入 'all' 处理全部）: ")
+                if choice.lower() == 'all':
+                    files_to_process = txt_files
                     break
-                print("❌ 无效的序号")
-            except ValueError:
-                print("❌ 请输入有效的序号")
-    
-    # 处理文件
-    print(f"\n即将处理 {len(files_to_process)} 个文件")
-    for file in files_to_process:
-        processor.process_file(file)
-    
-    print("\n=== 所有文件处理完成 ===")
+                
+                try:
+                    indices = [int(x.strip()) - 1 for x in choice.split(',')]
+                    files_to_process = [txt_files[i] for i in indices if 0 <= i < len(txt_files)]
+                    if files_to_process:
+                        break
+                    print("❌ 无效的序号")
+                except ValueError:
+                    print("❌ 请输入有效的序号")
+        
+        # 处理文件
+        print(f"\n即将处理 {len(files_to_process)} 个文件")
+        for file in files_to_process:
+            processor.process_file(file)
+        
+        print("\n=== 所有文件处理完成 ===")
+        
+    except Exception as e:
+        print(f"\n❌ 程序运行出错: {str(e)}")
+        import traceback
+        traceback.print_exc()
+    finally:
+        # 按任意键退出
+        print("\n按任意键退出程序...")
+        try:
+            # 兼容Python 2和3
+            input("")
+        except EOFError:
+            pass
 
 if __name__ == "__main__":
     main()
