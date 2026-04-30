@@ -20,6 +20,16 @@ def get_app_dir() -> str:
 class ChatSummaryProcessor:
     """聊天记录总结处理器"""
     
+    # 支持的聊天记录格式模式
+    MESSAGE_PATTERNS = [
+        # 微信格式: 2024-01-15 14:30:00 张三: 你好
+        re.compile(r'(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s+([^:]+):\s+(.*)'),
+        # QQ格式: [2024-01-15 14:30:00] 张三: 你好
+        re.compile(r'\[(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\]\s+([^:]+):\s+(.*)'),
+        # 简化格式: 张三: 你好
+        re.compile(r'^([^:]+):\s+(.*)'),
+    ]
+    
     def __init__(self, config_path: str = None):
         """初始化处理器，加载配置"""
         # 默认配置文件路径（相对于程序目录）
@@ -29,6 +39,8 @@ class ChatSummaryProcessor:
         self.config = self._load_config(config_path)
         self.client = self._init_client()
         self._init_parameters()
+        # 存储识别到的发言者列表
+        self.speakers = []
     
     def _load_config(self, config_path: str) -> configparser.ConfigParser:
         """加载配置文件"""
@@ -90,23 +102,92 @@ class ChatSummaryProcessor:
         print(f"  ❌  多次重试失败")
         return None
     
-    def _parse_messages(self, content: str) -> List[str]:
-        """解析消息，按空行分隔"""
-        # 按空行分割，保留消息完整性
-        message_blocks = re.split(r'\n\s*\n', content.strip())
+    def _parse_message_line(self, line: str) -> Optional[Dict[str, str]]:
+        """解析单条消息，提取时间、发言者和内容
         
-        # 过滤掉纯空的块
+        Returns:
+            dict: 包含 time, speaker, content 的字典，解析失败返回 None
+        """
+        line = line.strip()
+        if not line:
+            return None
+        
+        for pattern in self.MESSAGE_PATTERNS:
+            match = pattern.match(line)
+            if match:
+                groups = match.groups()
+                if len(groups) == 3:
+                    return {
+                        'time': groups[0],
+                        'speaker': groups[1],
+                        'content': groups[2]
+                    }
+                elif len(groups) == 2:
+                    return {
+                        'time': None,
+                        'speaker': groups[0],
+                        'content': groups[1]
+                    }
+        
+        return None
+    
+    def _parse_messages(self, content: str) -> List[Dict[str, str]]:
+        """解析消息，识别发言者
+        
+        Returns:
+            list: 包含消息字典的列表，每个字典包含 time, speaker, content
+        """
+        lines = content.split('\n')
         messages = []
-        for block in message_blocks:
-            block = block.strip()
-            if block:
-                messages.append(block)
+        current_message = None
+        
+        for line in lines:
+            parsed = self._parse_message_line(line)
+            
+            if parsed:
+                # 新消息开始
+                if current_message:
+                    messages.append(current_message)
+                current_message = parsed
+                # 记录发言者
+                if parsed['speaker'] and parsed['speaker'] not in self.speakers:
+                    self.speakers.append(parsed['speaker'])
+            elif current_message:
+                # 多行消息，追加内容
+                current_message['content'] += '\n' + line.strip()
+        
+        # 添加最后一条消息
+        if current_message:
+            messages.append(current_message)
         
         return messages
     
     def _count_messages(self, content: str) -> int:
-        """统计消息条数（通过空行判断）"""
+        """统计消息条数"""
         return len(self._parse_messages(content))
+    
+    def _format_message(self, message: Dict[str, str]) -> str:
+        """格式化消息为可读字符串"""
+        parts = []
+        if message['time']:
+            parts.append(message['time'])
+        if message['speaker']:
+            parts.append(f"{message['speaker']}:")
+        parts.append(message['content'])
+        return ' '.join(parts)
+    
+    def _format_messages_for_summary(self, messages: List[Dict[str, str]]) -> str:
+        """将消息列表格式化为适合AI总结的文本"""
+        formatted_lines = []
+        for msg in messages:
+            line = ""
+            if msg['time']:
+                line += f"[{msg['time']}] "
+            if msg['speaker']:
+                line += f"【{msg['speaker']}】: "
+            line += msg['content']
+            formatted_lines.append(line)
+        return '\n'.join(formatted_lines)
     
     def _estimate_summary_tokens(self, message_count: int) -> int:
         """估算总结所需的token数"""
@@ -147,9 +228,9 @@ class ChatSummaryProcessor:
             chunk_messages = messages[i:i + max_messages_per_split]
             split_name = f"{base_name}_part{i // max_messages_per_split + 1}.txt"
             
-            # 用空行连接消息，保持原始格式
+            # 用换行连接消息，保持格式化后的格式
             with open(split_name, 'w', encoding='utf-8') as f:
-                f.write('\n\n'.join(chunk_messages))
+                f.write('\n'.join([self._format_message(msg) for msg in chunk_messages]))
                 f.write('\n')  # 文件末尾换行
             
             splits.append(split_name)
@@ -158,7 +239,7 @@ class ChatSummaryProcessor:
         return splits
     
     def _chunk_by_messages(self, content: str) -> List[str]:
-        """将文本按消息条数分块（通过空行判断消息边界）"""
+        """将文本按消息条数分块（识别发言者）"""
         messages = self._parse_messages(content)
         
         chunks = []
@@ -166,7 +247,7 @@ class ChatSummaryProcessor:
         
         while i < len(messages):
             end = min(i + self.chunk_size, len(messages))
-            chunk = '\n\n'.join(messages[i:end])
+            chunk = self._format_messages_for_summary(messages[i:end])
             chunks.append(chunk)
             
             if end >= len(messages):
@@ -178,10 +259,17 @@ class ChatSummaryProcessor:
     
     def _summarize_chunk(self, chunk: str, chunk_num: int, total_chunks: int) -> Optional[str]:
         """对单个分块进行总结"""
+        # 获取已知的发言者列表
+        speakers_info = ""
+        if self.speakers:
+            speakers_info = f"\n已知发言者: {', '.join(self.speakers)}"
+        
         prompt = f"""请对以下聊天记录片段进行总结，要求：
 1. 使用markdown格式输出
-2. 提取时间、关键信息、对话要点和重要事件
-3. 保持简洁明了，突出重点
+2. 明确区分不同发言者的对话内容
+3. 提取时间、关键信息、对话要点和重要事件
+4. 保持简洁明了，突出重点
+{speakers_info}
 
 聊天记录片段 ({chunk_num}/{total_chunks}):
 {chunk}
@@ -190,11 +278,18 @@ class ChatSummaryProcessor:
     
     def _analyze_summary(self, summary_content: str) -> Optional[str]:
         """对总结内容进行深度分析"""
+        # 获取已知的发言者列表
+        speakers_info = ""
+        if self.speakers:
+            speakers_info = f"\n对话双方: {', '.join(self.speakers)}"
+        
         prompt = f"""请对以下聊天记录总结进行深度分析，要求：
 1. 事件进展分析：梳理整个对话中的事件发展脉络和关键节点，按时间顺序描述
 2. 双方关系分析：评估对话双方的关系类型（如朋友、同事、恋人等）、亲密度和互动模式
 3. 人物性格分析：根据对话内容推断主要人物的性格特点、沟通风格和行为模式
-4. 使用markdown格式输出，分点清晰，分析深入
+4. 在分析中明确标注每个发言者的行为和言论
+5. 使用markdown格式输出，分点清晰，分析深入
+{speakers_info}
 
 聊天记录总结：
 {summary_content}
@@ -214,13 +309,15 @@ class ChatSummaryProcessor:
         with open(file_path, 'r', encoding='utf-8') as f:
             content = f.read()
         
-        # 解析消息
+        # 解析消息（识别发言者）
         messages = self._parse_messages(content)
         
         # 分块处理
         chunks = self._chunk_by_messages(content)
         print(f"    消息条数: {len(messages)}")
         print(f"    消息分块: {len(chunks)} 个")
+        if self.speakers:
+            print(f"    识别到发言者: {', '.join(self.speakers)}")
         
         # 生成汇总文件名（确保输出到原始文件所在目录）
         base_name = os.path.splitext(file_path)[0]
